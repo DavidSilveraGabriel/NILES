@@ -179,3 +179,36 @@ def test_cors_allows_only_configured_origins():
     )
     assert "access-control-allow-origin" not in bad.headers
 
+
+def test_malformed_api_key_and_oversized_history_are_rejected_cleanly():
+    from app.security import validate_api_key_format
+
+    assert validate_api_key_format("clave-con-ñ-invalida-12345") is False
+    assert validate_api_key_format("clave con espacios 12345") is False
+
+    client = TestClient(create_app(Settings()))
+    malformed = client.post(
+        "/api/chat",
+        headers={"X-Provider-Api-Key": "clave con espacios 12345"},
+        data={"provider": "gemini", "model": "gemini-4-hydrogen", "prompt": "Hola"},
+    )
+    assert malformed.status_code == 400
+    assert malformed.json()["detail"]["code"] == "malformed_api_key"
+    assert malformed.headers.get("x-content-type-options") == "nosniff"
+    assert malformed.headers.get("cache-control") == "no-store"
+
+    huge_history = json.dumps([{"role": "user", "content": "a" * 5000}])
+    too_long = client.post(
+        "/api/chat",
+        headers={"X-Provider-Api-Key": "AIzaSyTestKeyForUnitTest123456"},
+        data={
+            "provider": "gemini",
+            "model": "gemini-4-hydrogen",
+            "prompt": "Hola",
+            "history_json": huge_history,
+        },
+    )
+    assert too_long.status_code == 400
+    assert too_long.json()["detail"]["code"] == "invalid_payload"
+
+

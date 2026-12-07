@@ -1,9 +1,10 @@
 """Aplicación FastAPI para NILES v3 (stateless, BYOK y validación estricta)."""
 
+import asyncio
 import json
 import logging
 import time
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,6 +20,7 @@ from app.security import (
     extract_client_ip,
     sanitize_error_message,
     sanitize_image,
+    validate_api_key_format,
 )
 from app.telemetry import emit_niles_event
 
@@ -32,13 +34,20 @@ for _handler in logging.getLogger().handlers:
 logger = logging.getLogger("niles.api")
 
 
+class HistoryTurnIn(BaseModel):
+    """Turno previo validado y acotado en longitud."""
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
 class ChatRequestMeta(BaseModel):
     """Esquema estricto para validar proveedor, modelo, prompt e historial."""
 
     provider: str = Field(min_length=2, max_length=32)
     model: str = Field(min_length=2, max_length=100)
     prompt: str = Field(min_length=1, max_length=4000)
-    history: List[HistoryTurn] = Field(default_factory=list, max_length=12)
+    history: List[HistoryTurnIn] = Field(default_factory=list, max_length=12)
 
 
 def _missing_key_detail(provider: str) -> dict[str, Any]:
@@ -65,6 +74,7 @@ def _missing_key_detail(provider: str) -> dict[str, Any]:
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     cfg = settings or Settings.from_env()
     limiter = SlidingWindowLimiter(max_requests=cfg.rate_limit_per_min, window_seconds=60)
+    inflight_semaphore = asyncio.Semaphore(20)
 
     app = FastAPI(
         title="NILES Multimodal API",
@@ -72,6 +82,15 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         docs_url=None,
         redoc_url=None,
     )
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     app.add_middleware(
         CORSMiddleware,
@@ -111,10 +130,10 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def chat(
         request: Request,
         background_tasks: BackgroundTasks,
-        provider: str = Form(...),
-        model: str = Form(...),
-        prompt: str = Form(...),
-        history_json: str = Form("[]"),
+        provider: str = Form(..., max_length=32),
+        model: str = Form(..., max_length=100),
+        prompt: str = Form(..., max_length=4500),
+        history_json: str = Form("[]", max_length=60_000),
         image: Optional[UploadFile] = File(None),
         x_provider_api_key: Optional[str] = Header(None, alias="X-Provider-Api-Key"),
     ) -> JSONResponse:
@@ -131,7 +150,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         api_key = (x_provider_api_key or "").strip()
         if not api_key:
             raise HTTPException(status_code=400, detail=_missing_key_detail(provider_id))
-        if len(api_key) < 12 or len(api_key) > 300 or any(c.isspace() for c in api_key):
+        if not validate_api_key_format(api_key):
             raise HTTPException(
                 status_code=400,
                 detail={"code": "malformed_api_key", "message": "El formato de la API key no es válido."},
@@ -146,7 +165,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                 model=model.strip(),
                 prompt=prompt.strip(),
                 history=[
-                    HistoryTurn(role=item["role"], content=item["content"].strip())
+                    HistoryTurnIn(role=item["role"], content=item["content"].strip())
                     for item in raw_history[-cfg.max_history_turns :]
                     if isinstance(item, dict) and item.get("role") in ("user", "assistant") and isinstance(item.get("content"), str) and item.get("content").strip()
                 ],
@@ -175,18 +194,25 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     detail={"code": "invalid_image", "message": str(exc)},
                 )
 
+        if inflight_semaphore.locked():
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "server_busy", "message": "El servicio está atendiendo varias consultas simultáneas. Intentá en unos segundos."},
+            )
+
         started = time.perf_counter()
         try:
-            result = await call_provider(
-                provider=meta.provider,
-                model=meta.model,
-                api_key=api_key,
-                prompt=meta.prompt,
-                history=meta.history,
-                image_bytes=image_bytes,
-                image_mime=image_mime,
-                timeout_seconds=cfg.provider_timeout_seconds,
-            )
+            async with inflight_semaphore:
+                result = await call_provider(
+                    provider=meta.provider,
+                    model=meta.model,
+                    api_key=api_key,
+                    prompt=meta.prompt,
+                    history=[HistoryTurn(role=h.role, content=h.content) for h in meta.history],
+                    image_bytes=image_bytes,
+                    image_mime=image_mime,
+                    timeout_seconds=cfg.provider_timeout_seconds,
+                )
         except ProviderCallError as exc:
             latency_ms = int((time.perf_counter() - started) * 1000)
             logger.warning("Fallo controlado en proveedor=%s modelo=%s code=%s", meta.provider, meta.model, exc.code)

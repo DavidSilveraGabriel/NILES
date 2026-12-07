@@ -1,30 +1,113 @@
-# NILES — API Multimodal Stateless (BYOK)
+# NILES v3 — API Multimodal Stateless (BYOK)
 
-Backend en **Python 3.12 + FastAPI** para el asistente multimodal de [silveradavid.com/niles](https://silveradavid.com/niles).
+<p align="center">
+  <img src="src/imgs/cover.png" alt="Portada de NILES" width="760">
+</p>
 
-## Arquitectura y seguridad
+**NILES** es un asistente multimodal stateless en **Python 3.12 + FastAPI** diseñado bajo arquitectura **BYOK (*Bring Your Own Key*)** y conectado a la interfaz nativa de [silveradavid.com/niles](https://silveradavid.com/niles/).
 
-- **BYOK sin persistencia:** la API key del visitante viaja en el header `X-Provider-Api-Key`, se usa únicamente en memoria para esa petición y nunca se guarda en disco, base de datos ni logs.
-- **Múltiples proveedores:** Google Gemini (`google-genai` Interactions API), OpenAI, Anthropic y OpenRouter.
-- **Sanitización de imágenes:** validación de formato (`JPEG`, `PNG`, `WEBP`), tamaño máximo (`5 MB`), dimensiones máximas (`4096×4096`) y re-codificación con Pillow para eliminar metadatos EXIF/XMP.
-- **Control de tráfico y CORS:** rate limit por IP en memoria y CORS explícito restringido a los orígenes configurados en `ALLOWED_ORIGINS`.
-- **Telemetría anónima:** envío opcional server-to-server (`PANEL_TELEMETRY_URL` + `NILES_TELEMETRY_TOKEN`) solo con métricas agregadas (`provider`, `model`, `hasImage`, `latencyMs`, `errorCode`), sin prompts, imágenes ni API keys.
+Permite conversar con historial en memoria y analizar imágenes (`JPEG`, `PNG`, `WEBP`) conectando con **Google Gemini**, **OpenAI**, **Anthropic** u **OpenRouter** sin almacenar claves de API, prompts ni archivos adjuntos en servidor.
 
-## Desarrollo local
+---
 
-```bash
+## Arquitectura actual
+
+```
+silveradavid.com/niles/ (Astro + Vanilla JS, clave en RAM)
+        │
+        ├── POST /api/chat (HTTPS + Header X-Provider-Api-Key)
+        │        │
+        ▼        ▼
+niles-api.silveradavid.com (FastAPI + Docker en Coolify)
+  ├── app/security.py   ──▶ Validación ASCII de clave, rate limit IP, redacción de logs,
+  │                         sanitización Pillow (sin EXIF/XMP, máx. 5 MB / 4096×4096 px)
+  ├── app/providers.py  ──▶ Adaptadores stateless (google-genai Interactions API store=False,
+  │                         AsyncOpenAI / OpenRouter, AsyncAnthropic)
+  └── app/telemetry.py  ──▶ Eventos agregados M2M (Bearer token) hacia panel.silveradavid.com
+                            [solo conteos y latencia; cero prompts, imágenes o API keys]
+```
+
+### Estructura del repositorio
+
+```text
+NILES/
+├── app/
+│   ├── __init__.py
+│   ├── config.py        # Catálogo público de proveedores/modelos y configuración por entorno
+│   ├── main.py          # Endpoints FastAPI, CORS explícito, cabeceras de seguridad y límites
+│   ├── providers.py     # Adaptadores unificados para Gemini, OpenAI, Anthropic y OpenRouter
+│   ├── security.py      # Rate limit IP, sanitización Pillow, redacción de secretos y validación
+│   └── telemetry.py     # Envío asíncrono no bloqueante de métricas agregadas al Panel
+├── tests/
+│   └── test_niles_api.py # Suite pytest (validación, EXIF, CORS, redacción, rate limit)
+├── src/imgs/            # Recursos gráficos del repositorio
+├── Dockerfile           # Imagen Python 3.12-slim con usuario no-root `niles` y HEALTHCHECK
+├── requirements.txt     # Dependencias de producción y pruebas
+├── AGENTS.md            # Reglas e invariantes de seguridad del repositorio
+└── README.md
+```
+
+---
+
+## Proveedores y endpoints
+
+| Endpoint | Método | Función |
+| --- | --- | --- |
+| `/health` | `GET` | Healthcheck del contenedor (`status`, `service`, `version`). |
+| `/providers` | `GET` | Catálogo de proveedores, modelos habilitados, soporte de visión y URLs oficiales para generar claves temporales. |
+| `/api/chat` | `POST` | Procesa `multipart/form-data` (`provider`, `model`, `prompt`, `history_json`, `image` opcional) usando `X-Provider-Api-Key`. |
+
+### Proveedores soportados
+- **Google Gemini:** `google-genai` (>= 3.5.0) sobre Interactions API con `store=False` (`gemini-4-hydrogen`, `gemini-4-argon`, `gemini-3.5-flash-lite`).
+- **OpenAI:** `openai` (`gpt-4o-mini`, `gpt-4o`).
+- **Anthropic:** `anthropic` (`claude-sonnet-4-20250514`, `claude-3-5-haiku-latest`).
+- **OpenRouter:** cliente compatible con OpenAI (`openai/gpt-4o-mini`, `anthropic/claude-sonnet-4`, `google/gemini-2.5-flash`, `deepseek/deepseek-chat-v3-0324` solo texto).
+
+---
+
+## Medidas de seguridad implementadas
+
+1. **Cero persistencia de API keys (BYOK):**
+   - La clave viaja únicamente por HTTPS en el header `X-Provider-Api-Key`, se valida como ASCII imprimible sin espacios (`12–300` caracteres) y se descarta al finalizar el request.
+   - Nunca se escribe en disco, base de datos, sesiones ni cookies. En el navegador (`silveradavid.com/niles/`), vive solo en una variable de memoria RAM y se limpia al cerrar la pestaña (`pagehide`) o con **Borrar clave**.
+2. **Redacción en logs y errores:**
+   - `SecretRedactingFilter` en el logger y `sanitize_error_message()` enmascaran patrones (`AIza...`, `sk-...`, `sk-ant-...`, `sk-or-...`, `Bearer ...`) y cualquier coincidencia exacta con la clave recibida antes de responder al cliente.
+3. **Sanitización de imágenes y protección contra decompression bombs:**
+   - Límite de entrada (`5 MB`), verificación de formato real (`JPEG`, `PNG`, `WEBP` vía Pillow), límite de dimensiones (`4096×4096 px` y `Image.MAX_IMAGE_PIXELS = 16 MP`), corrección de orientación (`ImageOps.exif_transpose`) y copia de píxeles a un lienzo nuevo con `info.clear()` para eliminar **EXIF, GPS, XMP y chunks auxiliares**.
+4. **Límites de entrada, concurrencia y tráfico:**
+   - Validación estricta con Pydantic (`prompt <= 4000` chars, `history <= 12` turnos de `<= 4000` chars, `history_json <= 60 000` chars).
+   - Rate limiter por IP (`SlidingWindowLimiter`, 20 req/min por defecto con cota máxima de claves en memoria) y semáforo global de concurrencia (`20` peticiones simultáneas como tope).
+5. **Perímetro HTTP y contenedor:**
+   - CORS restringido a orígenes explícitos (`ALLOWED_ORIGINS`, nunca `*`), cabeceras `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` y `Cache-Control: no-store`.
+   - Contenedor Docker corriendo como usuario sin privilegios (`niles`) y documentación Swagger/ReDoc deshabilitada en producción.
+6. **Telemetría anónima M2M:**
+   - Envía únicamente `{ version, event, provider, model, hasImage, latencyMs, errorCode }` a `PANEL_TELEMETRY_URL` con `Authorization: Bearer <NILES_TELEMETRY_TOKEN>`. Jamás incluye prompts, respuestas, imágenes, IP ni API keys.
+
+---
+
+## Desarrollo local y pruebas
+
+```powershell
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
-pytest
+pytest tests -v
 uvicorn app.main:app --reload --port 8000
 ```
 
 ## Variables de entorno (producción)
 
-| Variable | Uso |
-| --- | --- |
-| `ALLOWED_ORIGINS` | Lista separada por comas de orígenes CORS permitidos (por defecto `https://silveradavid.com,https://www.silveradavid.com`) |
-| `PANEL_TELEMETRY_URL` | URL de ingesta de telemetría en `panel.silveradavid.com` |
-| `NILES_TELEMETRY_TOKEN` | Token Bearer compartido server-to-server con el panel |
-| `RATE_LIMIT_PER_MIN` | Límite de consultas por IP por minuto (default `20`) |
+| Variable | Descripción | Valor por defecto |
+| --- | --- | --- |
+| `ALLOWED_ORIGINS` | Orígenes CORS autorizados (separados por coma, nunca `*`) | `https://silveradavid.com,https://www.silveradavid.com` |
+| `PANEL_TELEMETRY_URL` | Endpoint M2M de ingesta en `panel.silveradavid.com` | `""` (desactivado) |
+| `NILES_TELEMETRY_TOKEN` | Token Bearer compartido server-to-server con el panel | `""` (desactivado) |
+| `RATE_LIMIT_PER_MIN` | Máximo de consultas por IP por minuto | `20` |
+| `MAX_IMAGE_BYTES` | Tamaño máximo de imagen en bytes | `5242880` (5 MB) |
+| `MAX_PROMPT_CHARS` | Longitud máxima del prompt | `4000` |
+| `MAX_HISTORY_TURNS` | Máximo de turnos de historial aceptados | `12` |
+| `PROVIDER_TIMEOUT_SECONDS` | Timeout por llamada al proveedor de IA | `45.0` |
+
+## Licencia
+
+Distribuido bajo licencia MIT. Ver [LICENSE](LICENSE).

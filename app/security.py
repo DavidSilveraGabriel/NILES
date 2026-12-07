@@ -18,6 +18,7 @@ ALLOWED_IMAGE_FORMATS: Dict[str, str] = {
 
 MAX_PIXELS = 4096 * 4096
 MAX_DIMENSION = 4096
+Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
 _SECRET_PATTERN = re.compile(
     r"(AIza[0-9A-Za-z\-_]{20,}|sk-(?:ant-|or-|proj-)?[0-9A-Za-z\-_]{16,}|Bearer\s+[0-9A-Za-z\-_.]{12,})"
@@ -46,6 +47,15 @@ class SecretRedactingFilter(logging.Filter):
                     for k, v in record.args.items()
                 }
         return True
+
+
+def validate_api_key_format(api_key: str) -> bool:
+    """Valida longitud y ASCII imprimible para evitar errores de encoding en headers HTTP."""
+    return (
+        12 <= len(api_key) <= 300
+        and api_key.isascii()
+        and not any(c.isspace() or ord(c) < 32 for c in api_key)
+    )
 
 
 def sanitize_error_message(message: str, api_key: str = "") -> str:
