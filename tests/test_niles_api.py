@@ -134,9 +134,9 @@ def test_chat_success_passes_history_and_sanitized_image_without_leaking_key(mon
 def test_rate_limit_blocks_excess_requests():
     client = TestClient(create_app(Settings(rate_limit_per_min=2)))
     for _ in range(2):
-        r = client.post("/api/chat", data={"provider": "gemini", "model": "gemini-4-hydrogen", "prompt": "Hola"})
+        r = client.post("/api/chat", data={"provider": "gemini", "model": "gemini-3.5-flash-lite", "prompt": "Hola"})
         assert r.status_code == 400
-    blocked = client.post("/api/chat", data={"provider": "gemini", "model": "gemini-4-hydrogen", "prompt": "Hola"})
+    blocked = client.post("/api/chat", data={"provider": "gemini", "model": "gemini-3.5-flash-lite", "prompt": "Hola"})
     assert blocked.status_code == 429
 
 
@@ -276,6 +276,63 @@ def test_gemini_adapter_disables_long_retries_and_maps_503_immediately(monkeypat
     except providers.ProviderCallError as exc:
         assert exc.code == "provider_unavailable"
         assert exc.status_code == 503
+
+
+def test_discover_models_endpoint_filters_chat_models_and_masks_errors(monkeypatch):
+    from types import SimpleNamespace
+    from app import providers
+
+    class FakeModels:
+        async def list(self, **kwargs):
+            return SimpleNamespace(
+                page=[
+                    SimpleNamespace(
+                        name="models/gemini-3.5-flash-lite",
+                        display_name="Gemini 3.5 Flash-Lite",
+                        supported_actions=["generateContent"],
+                    ),
+                    SimpleNamespace(
+                        name="models/gemini-3.8-flash",
+                        display_name="Gemini 3.8 Flash",
+                        supported_actions=["generateContent"],
+                    ),
+                    SimpleNamespace(
+                        name="models/text-embedding-004",
+                        display_name="Embedding 004",
+                        supported_actions=["embedContent"],
+                    ),
+                    SimpleNamespace(
+                        name="models/gemini-2.5-flash-image",
+                        display_name="Gemini Image",
+                        supported_actions=["generateContent"],
+                    ),
+                ]
+            )
+
+    class FakeAsyncCtx:
+        async def __aenter__(self):
+            return SimpleNamespace(models=FakeModels())
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeClient:
+        def __init__(self, *, api_key, http_options=None):
+            self.aio = FakeAsyncCtx()
+
+    monkeypatch.setattr(providers.genai, "Client", FakeClient)
+
+    client = TestClient(create_app(Settings()))
+    res = client.post(
+        "/api/models",
+        headers={"X-Provider-Api-Key": "AIzaSyTestKeyForUnitTest123456"},
+        json={"provider": "gemini"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["provider"] == "gemini"
+    assert [m["id"] for m in body["models"]] == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
 
 
 

@@ -3,13 +3,15 @@
 import asyncio
 import base64
 from dataclasses import dataclass
+import re
 from typing import Any, Dict, List, Literal, Optional, Sequence
 
 from anthropic import AsyncAnthropic
 from google import genai
+import httpx
 from openai import AsyncOpenAI
 
-from app.config import PROVIDERS
+from app.config import PROVIDERS, ModelOption
 
 SYSTEM_PROMPT = (
     "Eres NILES, un asistente multimodal útil, claro y conciso. "
@@ -44,22 +46,163 @@ class ProviderResult:
     output_tokens: Optional[int] = None
 
 
+MODEL_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{1,119}$")
+_GEMINI_EXCLUDED_TOKENS = (
+    "embedding",
+    "imagen",
+    "veo",
+    "lyria",
+    "tts",
+    "transcribe",
+    "robotics",
+    "decision",
+    "aqa",
+    "bisect",
+    "nano-banana",
+    "-image",
+)
+_OPENAI_EXCLUDED_TOKENS = ("audio", "realtime", "transcribe", "tts", "search", "image", "instruct", "diarize")
+
+
 def validate_model(provider: str, model: str, has_image: bool) -> None:
-    """Verifica que el proveedor y modelo existan y soporten imagen si fue adjuntada."""
+    """Verifica proveedor, formato seguro del modelo y compatibilidad de imagen."""
     spec = PROVIDERS.get(provider)
     if not spec:
         raise ProviderCallError("unsupported_provider", "Proveedor no soportado.", status_code=400)
 
-    option = next((m for m in spec.models if m.id == model), None)
-    if not option:
-        raise ProviderCallError("unsupported_model", f"El modelo '{model}' no está habilitado para {spec.label}.", status_code=400)
+    if not MODEL_ID_PATTERN.match(model):
+        raise ProviderCallError("unsupported_model", f"El modelo '{model}' no tiene un identificador válido.", status_code=400)
 
-    if has_image and not option.supports_vision:
+    option = next((m for m in spec.models if m.id == model), None)
+    if option and has_image and not option.supports_vision:
         raise ProviderCallError(
             "vision_not_supported",
             f"El modelo {option.label} es solo de texto y no admite imágenes.",
             status_code=400,
         )
+
+
+def _merge_with_curated(provider: str, discovered: Sequence[ModelOption], limit: int = 25) -> List[ModelOption]:
+    curated = PROVIDERS[provider].models
+    by_id = {m.id: m for m in discovered}
+    ordered: List[ModelOption] = []
+    seen = set()
+    for c in curated:
+        if c.id in by_id:
+            ordered.append(by_id[c.id])
+            seen.add(c.id)
+    for m in discovered:
+        if m.id not in seen:
+            ordered.append(m)
+            seen.add(m.id)
+        if len(ordered) >= limit:
+            break
+    return ordered or list(curated)
+
+
+async def list_available_models(
+    *,
+    provider: str,
+    api_key: str,
+    timeout_seconds: float = 12.0,
+) -> List[ModelOption]:
+    """Consulta de forma stateless los modelos habilitados para esa API key."""
+    spec = PROVIDERS.get(provider)
+    if not spec:
+        raise ProviderCallError("unsupported_provider", "Proveedor no soportado.", status_code=400)
+
+    try:
+        if provider == "gemini":
+            http_options = {
+                "timeout": max(1000, int(timeout_seconds * 1000)),
+                "retry_options": {"attempts": 1},
+            }
+            async with genai.Client(api_key=api_key, http_options=http_options).aio as client:
+                pager = await asyncio.wait_for(
+                    client.models.list(config={"page_size": 100}),
+                    timeout=timeout_seconds,
+                )
+                found: List[ModelOption] = []
+                for item in getattr(pager, "page", []) or []:
+                    raw_name = getattr(item, "name", "") or ""
+                    mid = raw_name.removeprefix("models/")
+                    if not (mid.startswith("gemini-") or mid.startswith("gemma-")):
+                        continue
+                    lowered = mid.lower()
+                    if any(tok in lowered for tok in _GEMINI_EXCLUDED_TOKENS):
+                        continue
+                    actions = [a.lower() for a in (getattr(item, "supported_actions", None) or [])]
+                    if actions and "generatecontent" not in actions:
+                        continue
+                    label = (getattr(item, "display_name", None) or mid).strip()
+                    found.append(ModelOption(id=mid, label=label, supports_vision=not mid.startswith("gemma-")))
+                return _merge_with_curated("gemini", found)
+
+        if provider == "openai":
+            client = AsyncOpenAI(api_key=api_key, timeout=timeout_seconds, max_retries=0)
+            page = await asyncio.wait_for(client.models.list(), timeout=timeout_seconds)
+            raw_ids = sorted(
+                (getattr(m, "id", "") for m in getattr(page, "data", []) or []),
+                reverse=True,
+            )
+            found = [
+                ModelOption(id=mid, label=mid, supports_vision=True)
+                for mid in raw_ids
+                if mid.startswith(("gpt-4", "gpt-5", "o3", "o4"))
+                and not any(tok in mid.lower() for tok in _OPENAI_EXCLUDED_TOKENS)
+            ]
+            return _merge_with_curated("openai", found)
+
+        if provider == "anthropic":
+            client = AsyncAnthropic(api_key=api_key, timeout=timeout_seconds, max_retries=0)
+            page = await asyncio.wait_for(client.models.list(limit=30), timeout=timeout_seconds)
+            found = [
+                ModelOption(
+                    id=m.id,
+                    label=(getattr(m, "display_name", None) or m.id).strip(),
+                    supports_vision=True,
+                )
+                for m in (getattr(page, "data", []) or [])
+                if getattr(m, "id", "").startswith("claude-")
+            ]
+            return _merge_with_curated("anthropic", found)
+
+        if provider == "openrouter":
+            async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                key_resp = await client.get(
+                    "https://openrouter.ai/api/v1/key",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+                if key_resp.status_code in (401, 403):
+                    raise ProviderCallError(
+                        "invalid_api_key",
+                        "La API key ingresada fue rechazada por el proveedor. Verificá que esté activa y sin espacios extra.",
+                        status_code=401,
+                    )
+                models_resp = await client.get(
+                    "https://openrouter.ai/api/v1/models",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+                if models_resp.status_code >= 400:
+                    return list(spec.models)
+                payload = models_resp.json()
+                curated_ids = {m.id for m in spec.models}
+                found = []
+                for item in payload.get("data", []) or []:
+                    mid = item.get("id", "")
+                    if mid not in curated_ids and not mid.startswith(("openai/gpt-", "anthropic/claude-", "google/gemini-", "deepseek/")):
+                        continue
+                    modalities = (item.get("architecture") or {}).get("input_modalities") or []
+                    supports_vision = "image" in modalities if modalities else (mid != "deepseek/deepseek-chat-v3-0324")
+                    label = (item.get("name") or mid).strip()
+                    found.append(ModelOption(id=mid, label=label, supports_vision=supports_vision))
+                return _merge_with_curated("openrouter", found)
+    except ProviderCallError:
+        raise
+    except Exception as exc:
+        raise _classify_upstream_error(exc) from exc
+
+    return list(spec.models)
 
 
 def _classify_upstream_error(exc: Exception) -> ProviderCallError:

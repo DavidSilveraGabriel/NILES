@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from app.config import PROVIDERS, Settings
-from app.providers import HistoryTurn, ProviderCallError, call_provider
+from app.providers import HistoryTurn, ProviderCallError, call_provider, list_available_models
 from app.security import (
     ImageValidationError,
     SecretRedactingFilter,
@@ -45,9 +45,15 @@ class ChatRequestMeta(BaseModel):
     """Esquema estricto para validar proveedor, modelo, prompt e historial."""
 
     provider: str = Field(min_length=2, max_length=32)
-    model: str = Field(min_length=2, max_length=100)
+    model: str = Field(min_length=2, max_length=120)
     prompt: str = Field(min_length=1, max_length=4000)
     history: List[HistoryTurnIn] = Field(default_factory=list, max_length=12)
+
+
+class ModelsDiscoveryRequest(BaseModel):
+    """Esquema para consultar modelos activos de un proveedor con BYOK."""
+
+    provider: str = Field(min_length=2, max_length=32)
 
 
 def _missing_key_detail(provider: str) -> dict[str, Any]:
@@ -123,6 +129,64 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                     ],
                 }
                 for spec in PROVIDERS.values()
+            ],
+        }
+
+    @app.post("/api/models")
+    async def discover_models(
+        request: Request,
+        payload: ModelsDiscoveryRequest,
+        x_provider_api_key: Optional[str] = Header(None, alias="X-Provider-Api-Key"),
+    ) -> dict[str, Any]:
+        client_ip = extract_client_ip(request)
+        allowed, retry_after = limiter.check(client_ip)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail={"code": "rate_limited", "message": "Demasiadas consultas en poco tiempo. Esperá unos segundos."},
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        provider_id = payload.provider.strip().lower()
+        api_key = (x_provider_api_key or "").strip()
+        if not api_key:
+            raise HTTPException(status_code=400, detail=_missing_key_detail(provider_id))
+        if not validate_api_key_format(api_key):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "malformed_api_key", "message": "El formato de la API key no es válido."},
+            )
+
+        if inflight_semaphore.locked():
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "server_busy", "message": "Servidor ocupado en este momento. Intentá en unos segundos."},
+            )
+
+        async with inflight_semaphore:
+            try:
+                models = await list_available_models(
+                    provider=provider_id,
+                    api_key=api_key,
+                    timeout_seconds=min(12.0, cfg.provider_timeout_seconds),
+                )
+            except ProviderCallError as exc:
+                safe_msg = sanitize_error_message(exc.message, api_key)
+                raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": safe_msg}) from exc
+            except Exception as exc:
+                safe_err = sanitize_error_message(str(exc), api_key)
+                logger.exception("Error inesperado listando modelos en proveedor=%s: %s", provider_id, safe_err)
+                raise HTTPException(
+                    status_code=500,
+                    detail={"code": "internal_error", "message": "No se pudieron consultar los modelos disponibles."},
+                ) from exc
+
+        return {
+            "provider": provider_id,
+            "source": "live",
+            "models": [
+                {"id": m.id, "label": m.label, "supportsVision": m.supports_vision}
+                for m in models
             ],
         }
 

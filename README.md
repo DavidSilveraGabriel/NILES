@@ -54,11 +54,12 @@ NILES/
 | Endpoint | Método | Función |
 | --- | --- | --- |
 | `/health` | `GET` | Healthcheck del contenedor (`status`, `service`, `version`). |
-| `/providers` | `GET` | Catálogo de proveedores, modelos habilitados, soporte de visión y URLs oficiales para generar claves temporales. |
+| `/providers` | `GET` | Catálogo inicial de proveedores, modelos recomendados, soporte de visión y URLs oficiales. |
+| `/api/models` | `POST` | Lista de forma stateless los modelos actualmente disponibles para la API key ingresada (`X-Provider-Api-Key`). |
 | `/api/chat` | `POST` | Procesa `multipart/form-data` (`provider`, `model`, `prompt`, `history_json`, `image` opcional) usando `X-Provider-Api-Key`. |
 
 ### Proveedores soportados
-- **Google Gemini:** `google-genai` (>= 3.5.0) sobre Interactions API con `store=False` (`gemini-4-hydrogen`, `gemini-4-argon`, `gemini-3.5-flash-lite`).
+- **Google Gemini:** `google-genai` (>= 3.5.0) sobre Interactions API con `store=False` (por defecto `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-4-argon` + detección en vivo por cuenta).
 - **OpenAI:** `openai` (`gpt-4o-mini`, `gpt-4o`).
 - **Anthropic:** `anthropic` (`claude-sonnet-4-20250514`, `claude-3-5-haiku-latest`).
 - **OpenRouter:** cliente compatible con OpenAI (`openai/gpt-4o-mini`, `anthropic/claude-sonnet-4`, `google/gemini-2.5-flash`, `deepseek/deepseek-chat-v3-0324` solo texto).

@@ -30,9 +30,9 @@ PROVIDERS: Dict[str, ProviderSpec] = {
         label="Google Gemini",
         key_url="https://aistudio.google.com/apikey",
         models=[
-            ModelOption(id="gemini-4-hydrogen", label="Gemini 4 Hydrogen", supports_vision=True),
-            ModelOption(id="gemini-4-argon", label="Gemini 4 Argon", supports_vision=True),
             ModelOption(id="gemini-3.5-flash-lite", label="Gemini 3.5 Flash-Lite", supports_vision=True),
+            ModelOption(id="gemini-3.8-flash", label="Gemini 3.8 Flash", supports_vision=True),
+            ModelOption(id="gemini-4-argon", label="Gemini 4 Argon", supports_vision=True),
         ],
     ),
     "openai": ProviderSpec(
