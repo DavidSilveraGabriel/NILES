@@ -72,11 +72,23 @@ def _classify_upstream_error(exc: Exception) -> ProviderCallError:
             "La API key ingresada fue rechazada por el proveedor. Verificá que esté activa y sin espacios extra.",
             status_code=401,
         )
+    if status == 404 or "not found" in lowered or "does not exist" in lowered:
+        return ProviderCallError(
+            "model_unavailable",
+            "El modelo seleccionado no está disponible para tu API key o región en este momento.",
+            status_code=400,
+        )
     if status == 429 or "rate limit" in lowered or "quota" in lowered or "insufficient_quota" in lowered:
         return ProviderCallError(
             "provider_quota_exceeded",
             "El proveedor rechazó la consulta por límite de cuota o rate limit de tu API key.",
             status_code=429,
+        )
+    if status == 503 or "503" in lowered or "service unavailable" in lowered or "overloaded" in lowered or "high demand" in lowered:
+        return ProviderCallError(
+            "provider_unavailable",
+            "El modelo devolvió 503 (saturación o indisponibilidad temporal en el proveedor). Probá de nuevo en unos segundos o cambiá de modelo (por ejemplo, Gemini 3.5 Flash-Lite).",
+            status_code=503,
         )
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in lowered:
         return ProviderCallError("provider_timeout", "El proveedor tardó demasiado en responder.", status_code=504)
@@ -100,14 +112,14 @@ async def call_provider(
     try:
         if provider == "gemini":
             return await asyncio.wait_for(
-                asyncio.to_thread(
-                    _call_gemini_sync,
+                _call_gemini_async(
                     api_key=api_key,
                     model=model,
                     prompt=prompt,
                     history=history,
                     image_bytes=image_bytes,
                     image_mime=image_mime,
+                    timeout_seconds=timeout_seconds,
                 ),
                 timeout=timeout_seconds,
             )
@@ -140,7 +152,7 @@ async def call_provider(
     raise ProviderCallError("unsupported_provider", "Proveedor no soportado.", status_code=400)
 
 
-def _call_gemini_sync(
+async def _call_gemini_async(
     *,
     api_key: str,
     model: str,
@@ -148,8 +160,8 @@ def _call_gemini_sync(
     history: Sequence[HistoryTurn],
     image_bytes: Optional[bytes],
     image_mime: Optional[str],
+    timeout_seconds: float,
 ) -> ProviderResult:
-    client = genai.Client(api_key=api_key)
     steps: List[Dict[str, Any]] = []
     for turn in history:
         step_type = "user_input" if turn.role == "user" else "model_output"
@@ -166,12 +178,18 @@ def _call_gemini_sync(
         )
     steps.append({"type": "user_input", "content": current_content})
 
-    interaction = client.interactions.create(
-        model=model,
-        input=steps,
-        system_instruction=SYSTEM_PROMPT,
-        store=False,
-    )
+    # Sin reintentos automáticos largos (p. ej. Retry-After: 30 en HTTP 503) para responder rápido al usuario.
+    http_options = {
+        "timeout": max(1000, int(timeout_seconds * 1000)),
+        "retry_options": {"attempts": 1},
+    }
+    async with genai.Client(api_key=api_key, http_options=http_options).aio as client:
+        interaction = await client.interactions.create(
+            model=model,
+            input=steps,
+            system_instruction=SYSTEM_PROMPT,
+            store=False,
+        )
     reply_text = (getattr(interaction, "output_text", None) or "").strip()
     if not reply_text:
         raise ProviderCallError("empty_response", "El modelo devolvió una respuesta vacía.", status_code=502)
@@ -195,7 +213,7 @@ async def _call_openai_compatible(
     image_mime: Optional[str],
     timeout_seconds: float,
 ) -> ProviderResult:
-    kwargs: Dict[str, Any] = {"api_key": api_key, "timeout": timeout_seconds}
+    kwargs: Dict[str, Any] = {"api_key": api_key, "timeout": timeout_seconds, "max_retries": 0}
     if provider == "openrouter":
         kwargs["base_url"] = "https://openrouter.ai/api/v1"
         kwargs["default_headers"] = {
@@ -249,7 +267,7 @@ async def _call_anthropic(
     image_mime: Optional[str],
     timeout_seconds: float,
 ) -> ProviderResult:
-    client = AsyncAnthropic(api_key=api_key, timeout=timeout_seconds)
+    client = AsyncAnthropic(api_key=api_key, timeout=timeout_seconds, max_retries=0)
     messages: List[Dict[str, Any]] = [{"role": turn.role, "content": turn.content} for turn in history]
 
     if image_bytes and image_mime:

@@ -212,3 +212,70 @@ def test_malformed_api_key_and_oversized_history_are_rejected_cleanly():
     assert too_long.json()["detail"]["code"] == "invalid_payload"
 
 
+def test_gemini_adapter_disables_long_retries_and_maps_503_immediately(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app import providers
+
+    captured = {}
+
+    class FakeUpstream503(Exception):
+        status_code = 503
+
+    class FakeInteractions:
+        async def create(self, **kwargs):
+            captured["create_kwargs"] = kwargs
+            if captured.get("fail_503"):
+                raise FakeUpstream503("Service Unavailable")
+            return SimpleNamespace(
+                output_text="Hola desde Gemini 4 Hydrogen",
+                usage=SimpleNamespace(total_input_tokens=10, total_output_tokens=6),
+            )
+
+    class FakeAsyncCtx:
+        async def __aenter__(self):
+            return SimpleNamespace(interactions=FakeInteractions())
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FakeClient:
+        def __init__(self, *, api_key, http_options=None):
+            captured["api_key"] = api_key
+            captured["http_options"] = http_options
+            self.aio = FakeAsyncCtx()
+
+    monkeypatch.setattr(providers.genai, "Client", FakeClient)
+
+    result = asyncio.run(
+        providers.call_provider(
+            provider="gemini",
+            model="gemini-4-hydrogen",
+            api_key="AIzaSyTestKeyForUnitTest123456",
+            prompt="Hola",
+            history=[],
+            timeout_seconds=15.0,
+        )
+    )
+    assert result.reply_text == "Hola desde Gemini 4 Hydrogen"
+    assert captured["http_options"] == {"timeout": 15000, "retry_options": {"attempts": 1}}
+    assert captured["create_kwargs"]["store"] is False
+
+    captured["fail_503"] = True
+    try:
+        asyncio.run(
+            providers.call_provider(
+                provider="gemini",
+                model="gemini-4-hydrogen",
+                api_key="AIzaSyTestKeyForUnitTest123456",
+                prompt="Hola",
+                history=[],
+            )
+        )
+        assert False, "Debió lanzar ProviderCallError(503)"
+    except providers.ProviderCallError as exc:
+        assert exc.code == "provider_unavailable"
+        assert exc.status_code == 503
+
+
+
