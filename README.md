@@ -83,6 +83,11 @@ NILES/
 6. **Telemetría anónima M2M:**
    - Envía únicamente `{ version, event, provider, model, hasImage, latencyMs, errorCode }` a `PANEL_TELEMETRY_URL` con `Authorization: Bearer <NILES_TELEMETRY_TOKEN>`. Jamás incluye prompts, respuestas, imágenes, IP ni API keys.
 
+### Guardas de infraestructura y perímetro (Cloudflare y Coolify)
+- **Cloudflare `SSL/TLS Full (Strict)` + Rate Limiting en el edge:** reforzar `POST /api/chat` con regla WAF/Rate Limit en Cloudflare, dado que el limitador en Python (`SlidingWindowLimiter`) reside en memoria por proceso y se reinicia en cada despliegue.
+- **Bloqueo de bypass directo al origen (`CF-Connecting-IP`):** proteger el servidor de origen con **Authenticated Origin Pulls** (mTLS) en Cloudflare o restringiendo los puertos `80`/`443` del VPS a rangos IP de Cloudflare para que no puedan falsearse `CF-Connecting-IP` ni `X-Forwarded-For`.
+- **Cuotas de CPU y RAM en Coolify:** configurar límites de CPU/memoria en el contenedor `SilveraDavid_niles_api` para aislar picos de decodificación Pillow (hasta `20` peticiones simultáneas de imágenes de hasta `16 MP`) del resto de servicios en el VPS.
+
 ---
 
 ## Desarrollo local y pruebas
