@@ -1,0 +1,181 @@
+"""Pruebas unitarias y de seguridad para NILES v3."""
+
+import io
+import json
+import logging
+from pathlib import Path
+import sys
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.config import Settings
+from app.main import create_app
+from app.providers import ProviderResult
+from app.security import ImageValidationError, SecretRedactingFilter, sanitize_error_message, sanitize_image
+
+
+def _sample_jpeg_with_exif() -> bytes:
+    img = Image.new("RGB", (64, 48), color=(40, 120, 200))
+    exif = Image.Exif()
+    exif[0x010E] = "GPS-SECRET-LOCATION"
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", exif=exif)
+    return buf.getvalue()
+
+
+def test_health_and_providers_catalog():
+    client = TestClient(create_app(Settings()))
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+    providers = client.get("/providers")
+    assert providers.status_code == 200
+    ids = {p["id"] for p in providers.json()["providers"]}
+    assert ids == {"gemini", "openai", "anthropic", "openrouter"}
+
+
+def test_missing_api_key_returns_structured_notice_with_provider_url():
+    client = TestClient(create_app(Settings()))
+    res = client.post(
+        "/api/chat",
+        data={"provider": "anthropic", "model": "claude-sonnet-4-20250514", "prompt": "Hola"},
+    )
+    assert res.status_code == 400
+    detail = res.json()["detail"]
+    assert detail["code"] == "missing_api_key"
+    assert detail["keyUrl"] == "https://console.anthropic.com/settings/keys"
+    assert "temporal" in detail["message"].lower()
+    assert len(detail["providers"]) == 4
+
+
+def test_sanitize_image_strips_exif_and_rejects_invalid_bytes():
+    raw_with_exif = _sample_jpeg_with_exif()
+    assert b"GPS-SECRET-LOCATION" in raw_with_exif
+
+    clean_bytes, mime = sanitize_image(raw_with_exif)
+    assert mime == "image/jpeg"
+    assert b"GPS-SECRET-LOCATION" not in clean_bytes
+
+    with Image.open(io.BytesIO(clean_bytes)) as parsed:
+        assert len(parsed.getexif()) == 0
+
+    try:
+        sanitize_image(b"not-an-image")
+        assert False, "Debió rechazar bytes inválidos"
+    except ImageValidationError:
+        pass
+
+
+def test_secret_redaction_never_leaks_api_keys():
+    secret = "sk-ant-secret-1234567890abcdef"
+    cleaned = sanitize_error_message(f"Error upstream con {secret} y AIzaSyFakeKey123456789012345", secret)
+    assert secret not in cleaned
+    assert "AIzaSy" not in cleaned
+
+    record = logging.LogRecord("test", logging.WARNING, __file__, 1, f"Fallo con {secret}", (), None)
+    SecretRedactingFilter().filter(record)
+    assert secret not in record.msg
+
+
+def test_chat_success_passes_history_and_sanitized_image_without_leaking_key(monkeypatch):
+    captured = {}
+
+    async def fake_call_provider(**kwargs):
+        captured["kwargs"] = kwargs
+        return ProviderResult(reply_text="Veo un rectángulo azul.", input_tokens=120, output_tokens=14)
+
+    telemetry_events = []
+
+    async def fake_emit(settings, **kwargs):
+        telemetry_events.append(kwargs)
+
+    monkeypatch.setattr("app.main.call_provider", fake_call_provider)
+    monkeypatch.setattr("app.main.emit_niles_event", fake_emit)
+
+    client = TestClient(create_app(Settings(panel_telemetry_url="https://panel.test/api/niles/events", niles_telemetry_token="t")))
+    raw_img = _sample_jpeg_with_exif()
+    history = [
+        {"role": "user", "content": "Hola"},
+        {"role": "assistant", "content": "Hola, ¿qué analizamos?"},
+    ]
+
+    res = client.post(
+        "/api/chat",
+        headers={"X-Provider-Api-Key": "AIzaSyTestKeyForUnitTest123456"},
+        data={
+            "provider": "gemini",
+            "model": "gemini-4-hydrogen",
+            "prompt": "¿Qué ves en la imagen?",
+            "history_json": json.dumps(history),
+        },
+        files={"image": ("foto.jpg", raw_img, "image/jpeg")},
+    )
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["reply"] == "Veo un rectángulo azul."
+    assert body["imageSanitized"] is True
+    assert len(captured["kwargs"]["history"]) == 2
+    assert b"GPS-SECRET-LOCATION" not in captured["kwargs"]["image_bytes"]
+
+    assert len(telemetry_events) == 1
+    event = telemetry_events[0]
+    assert event["event"] == "chat_turn"
+    assert event["provider"] == "gemini"
+    assert event["has_image"] is True
+    assert "prompt" not in event
+    assert "api_key" not in event
+
+
+def test_rate_limit_blocks_excess_requests():
+    client = TestClient(create_app(Settings(rate_limit_per_min=2)))
+    for _ in range(2):
+        r = client.post("/api/chat", data={"provider": "gemini", "model": "gemini-4-hydrogen", "prompt": "Hola"})
+        assert r.status_code == 400
+    blocked = client.post("/api/chat", data={"provider": "gemini", "model": "gemini-4-hydrogen", "prompt": "Hola"})
+    assert blocked.status_code == 429
+
+
+def test_text_only_model_rejects_image():
+    client = TestClient(create_app(Settings()))
+    raw_img = _sample_jpeg_with_exif()
+    res = client.post(
+        "/api/chat",
+        headers={"X-Provider-Api-Key": "sk-or-testkey1234567890"},
+        data={
+            "provider": "openrouter",
+            "model": "deepseek/deepseek-chat-v3-0324",
+            "prompt": "Describe la imagen",
+        },
+        files={"image": ("foto.jpg", raw_img, "image/jpeg")},
+    )
+    assert res.status_code == 400
+    assert res.json()["detail"]["code"] == "vision_not_supported"
+
+
+def test_cors_allows_only_configured_origins():
+    client = TestClient(create_app(Settings()))
+    ok = client.options(
+        "/api/chat",
+        headers={
+            "Origin": "https://silveradavid.com",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "Content-Type, X-Provider-Api-Key",
+        },
+    )
+    assert ok.status_code == 200
+    assert ok.headers.get("access-control-allow-origin") == "https://silveradavid.com"
+
+    bad = client.options(
+        "/api/chat",
+        headers={
+            "Origin": "https://evil.example",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+    assert "access-control-allow-origin" not in bad.headers
+

@@ -1,33 +1,19 @@
-# Ignorar el entorno virtual
 venv/
-
-# Ignorar archivos de configuración sensibles
+.venv/
 .env
-
-# Ignorar archivos y carpetas específicas de sistemas operativos
 .DS_Store
 Thumbs.db
-
-# Ignorar archivos de log y depuración
+desktop.ini
 *.log
-
-# Ignorar cachés de Python
 __pycache__/
 *.py[cod]
-
-# Ignorar archivos creados por herramientas de desarrollo
+.pytest_cache/
 .idea/
 .vscode/
 *.swp
-
-# Ignorar dependencias instaladas localmente
 dist/
 build/
-
-# Ignorar configuraciones de distribución
 .Python
-
-# Ignorar archivos temporales de compilación
 *.so
 *.o
 *.a
